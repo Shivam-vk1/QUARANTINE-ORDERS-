@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ERP + Power BI Merger</title>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<style>
+:root{font-family:Inter,Segoe UI,Arial,sans-serif;color:#172033;background:#f4f6fa}
+*{box-sizing:border-box}body{margin:0;padding:28px 16px}.wrap{max-width:900px;margin:auto}
+header{margin-bottom:22px}h1{font-size:27px;margin:0 0 7px}p{color:#5b6577;line-height:1.5;margin:5px 0}
+.card{background:#fff;border:1px solid #e1e6ef;border-radius:14px;padding:20px;margin:14px 0;box-shadow:0 3px 14px #17203308}
+.steps{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.upload{border:1.5px dashed #aab5c7;border-radius:12px;padding:18px;min-height:145px}
+.upload strong{display:block;margin-bottom:7px}.upload input{display:block;margin-top:16px;max-width:100%}
+button{border:0;border-radius:9px;padding:13px 20px;background:#175cd3;color:white;font-weight:650;font-size:15px;cursor:pointer}
+button:disabled{opacity:.45;cursor:not-allowed}.actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:18px}
+#status{font-size:14px;color:#39465a}.bar{height:7px;background:#e9edf4;border-radius:8px;overflow:hidden;margin-top:12px;display:none}.bar span{display:block;height:100%;width:0;background:#175cd3;transition:width .2s}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:16px}
+.metric{background:#f7f9fc;border-radius:10px;padding:13px}.metric b{display:block;font-size:21px;margin-bottom:3px}.metric small{color:#667085}
+.note{font-size:13px;background:#f7f9fc;border-left:3px solid #667085;padding:12px;border-radius:6px;color:#4b5565}
+.good{color:#087443}.warn{color:#a15c00}.bad{color:#b42318}
+footer{font-size:12px;color:#697386;margin:18px 2px}
+@media(max-width:650px){.steps{grid-template-columns:1fr}.metrics{grid-template-columns:1fr 1fr}body{padding:18px 10px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+<h1>ERP + Power BI Excel Merger</h1>
+<p>दोनों Excel reports चुनें, Merge दबाएँ और Master Excel डाउनलोड करें।</p>
+</header>
+<div class="card">
+<div class="steps">
+<div class="upload">
+<strong>1. ERP Excel Report</strong>
+<p>ERP की .xlsx या .xls फाइल चुनें।</p>
+<input id="erpFile" type="file" accept=".xlsx,.xls,.xlsm">
+<div id="erpName"></div>
+</div>
+<div class="upload">
+<strong>2. Power BI Excel Report</strong>
+<p>Power BI export की .xlsx या .xls फाइल चुनें।</p>
+<input id="pbiFile" type="file" accept=".xlsx,.xls,.xlsm">
+<div id="pbiName"></div>
+</div>
+</div>
+<div class="actions">
+<button id="mergeBtn" disabled>Merge Reports</button>
+<span id="status">दोनों फाइलें चुनें।</span>
+</div>
+<div class="bar" id="bar"><span id="barFill"></span></div>
+<div id="results"></div>
+</div>
+<div class="card">
+<strong>Matching rules</strong>
+<p>पहले GRN Number + Item Number + Quarantine Number से मिलान होगा। यदि यह न मिले, तो GRN + Item का fallback केवल तब होगा जब Power BI में उस जोड़ी की ठीक एक row हो।</p>
+<p>ERP की सभी rows और ERP Batch Number सुरक्षित रहेंगे। Vehicle Number Power BI के REMARKS से निकलेगा और एक GRN पर अलग-अलग vehicle मिले तो उसे conflict report में दिखाया जाएगा।</p>
+<div class="note">आपकी Excel फाइलें browser में ही process होती हैं। उन्हें इस website, GitHub या किसी server पर upload नहीं किया जाता। यह page Excel processing library को CDN से load करता है, इसलिए पहली बार internet जरूरी है। कंपनी की IT policy की अनुमति लेकर ही इस्तेमाल करें।</div>
+</div>
+<footer>Private browser-side processing • No account or login required</footer>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+let erpFile=null,pbiFile=null;
+function showFile(input,nameId,which){const f=input.files[0];if(which==='erp')erpFile=f;else pbiFile=f;$(nameId).textContent=f?f.name:'';$('mergeBtn').disabled=!(erpFile&&pbiFile);}
+$('erpFile').addEventListener('change',e=>showFile(e.target,'erpName','erp'));
+$('pbiFile').addEventListener('change',e=>showFile(e.target,'pbiName','pbi'));
+const cleanHeader=s=>String(s??'').trim().replace(/\s+/g,' ').toUpperCase();
+const norm=v=>{if(v===null||v===undefined)return '';return String(v).trim().replace(/\s+/g,'').toUpperCase()};
+const val=(r,k)=>r[k]===undefined||r[k]===null?'':r[k];
+function readSheet(buffer){const wb=XLSX.read(buffer,{type:'array',cellDates:true});const ws=wb.Sheets[wb.SheetNames[0]];const raw=XLSX.utils.sheet_to_json(ws,{defval:'',raw:false});return raw.map(row=>{const o={};for(const [k,v] of Object.entries(row))o[cleanHeader(k)]=v;return o;});}
+function vehicleCandidates(s){
+ const text=String(s??'').toUpperCase();
+ const re=/(?<![A-Z0-9])([A-Z]{2})[\s-]?(\d{2})[\s-]?([A-Z]{1,3})[\s-]?(\d{4})(?![A-Z0-9])/g;
+ const out=[];let m;while((m=re.exec(text))!==null)out.push(m[1]+m[2]+m[3]+m[4]);
+ return [...new Set(out)];
+}
+function key(grn,item,q){return [norm(grn),norm(item),norm(q)].join('|')}
+function pair(grn,item){return [norm(grn),norm(item)].join('|')}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function setProgress(p,msg){$('bar').style.display='block';$('barFill').style.width=p+'%';$('status').textContent=msg;}
+$('mergeBtn').addEventListener('click',async()=>{
+ try{
+  $('mergeBtn').disabled=true;$('results').innerHTML='';setProgress(8,'Files पढ़ी जा रही हैं…');
+  const [eb,pb]=await Promise.all([erpFile.arrayBuffer(),pbiFile.arrayBuffer()]);
+  const erp=readSheet(eb),pbi=readSheet(pb);
+  if(!erp.length||!pbi.length)throw new Error('किसी एक Excel sheet में data नहीं मिला।');
+  const erpReq=['QUARANTINE NUMBER','ITEM NUMBER','GRN NUMBER'];
+  const pbiReq=['QUARANTINE ID','ITEM ID','GRNNO','REMARKS'];
+  const eh=Object.keys(erp[0]),ph=Object.keys(pbi[0]);
+  const missingE=erpReq.filter(x=>!eh.includes(x)),missingP=pbiReq.filter(x=>!ph.includes(x));
+  if(missingE.length||missingP.length)throw new Error('Required columns नहीं मिले। ERP: '+missingE.join(', ')+' | Power BI: '+missingP.join(', '));
+  setProgress(25,'Power BI matching index बनाया जा रहा है…');
+  const full=new Map(),pairs=new Map(),vehicleByGrn=new Map();
+  for(let i=0;i<pbi.length;i++){
+   const r=pbi[i],k=key(val(r,'GRNNO'),val(r,'ITEM ID'),val(r,'QUARANTINE ID')),pk=pair(val(r,'GRNNO'),val(r,'ITEM ID'));
+   if(!full.has(k))full.set(k,[]);full.get(k).push({row:r,index:i+2});
+   if(!pairs.has(pk))pairs.set(pk,[]);pairs.get(pk).push({row:r,index:i+2});
+   const grn=norm(val(r,'GRNNO'));
+   if(grn){if(!vehicleByGrn.has(grn))vehicleByGrn.set(grn,new Set());for(const v of vehicleCandidates(val(r,'REMARKS')))vehicleByGrn.get(grn).add(v);}
+  }
+  setProgress(55,'ERP rows का मिलान हो रहा है…');
+  const master=[],errors=[],usedPbi=new Set(),conflicts=[];
+  const pbiFields=['BRANCH','SITE','WAREHOUSE','BATCH','BATCHSTATUS','MFGDATE','EXPIRYDATE','QUARANTINE LOCATIONS','QUARANTINE STATUS','RESULTTYPE','REASON CODE','REASON DESCRIPTION','REMARKS','INSPECTED BY','INSPECTED DATE TIME'];
+  for(let i=0;i<erp.length;i++){
+   const r=erp[i],grn=val(r,'GRN NUMBER'),item=val(r,'ITEM NUMBER'),q=val(r,'QUARANTINE NUMBER');
+   const exact=full.get(key(grn,item,q))||[];const p=pair(grn,item);let match=null,method='UNMATCHED',status='UNMATCHED';
+   if(exact.length===1){match=exact[0];method='EXACT: GRN + ITEM + QUARANTINE';status='MATCHED';}
+   else if(exact.length>1){status='AMBIGUOUS: DUPLICATE EXACT KEY';}
+   else {const candidates=pairs.get(p)||[];if(candidates.length===1){match=candidates[0];method='FALLBACK: UNIQUE GRN + ITEM';status='MATCHED';}else if(candidates.length>1){status='AMBIGUOUS: MULTIPLE GRN + ITEM ROWS';}}
+   if(match)usedPbi.add(match.index);
+   const grnNorm=norm(grn),vs=grnNorm&&vehicleByGrn.has(grnNorm)?[...vehicleByGrn.get(grnNorm)]:[];
+   const vehicle=vs.length===1?vs[0]:'';
+   const out={...r,'Vehicle Number':vehicle,'Match Method':method,'Match Status':status,'Power BI Remarks':match?val(match.row,'REMARKS'):''};
+   for(const f of pbiFields){if(!Object.keys(out).includes('Power BI '+f))out['Power BI '+f]=match?val(match.row,f):'';}
+   master.push(out);
+   if(status!=='MATCHED')errors.push({'ERP Excel Row':i+2,'GRN Number':grn,'Item Number':item,'Quarantine Number':q,'Issue':status,'Vehicle Number':vehicle});
+  }
+  for(const [g,set] of vehicleByGrn.entries())if(set.size>1)conflicts.push({'GRN Number':g,'Vehicle Candidates':[...set].join(', '),'Action':'Manual verification required'});
+  // Informational vehicle blanks are listed separately, not treated as merge failures.
+  const vehicleMissing=master.filter(r=>norm(r['GRN NUMBER'])&&!r['Vehicle Number']).map(r=>({'ERP Excel Row':master.indexOf(r)+2,'GRN Number':r['GRN NUMBER'],'Item Number':r['ITEM NUMBER'],'Quarantine Number':r['QUARANTINE NUMBER'],'Issue':'Vehicle not found or GRN has conflicting vehicles'}));
+  const unmatchedPbi=pbi.length-usedPbi.size;
+  const summary=[
+   {'Metric':'ERP rows', 'Value':erp.length},
+   {'Metric':'Power BI rows','Value':pbi.length},
+   {'Metric':'Matched ERP rows','Value':master.filter(r=>r['Match Status']==='MATCHED').length},
+   {'Metric':'Unmatched / ambiguous ERP rows','Value':errors.length},
+   {'Metric':'GRNs with multiple vehicle candidates','Value':conflicts.length},
+   {'Metric':'ERP rows with blank vehicle','Value':vehicleMissing.length},
+   {'Metric':'Power BI rows not uniquely used','Value':unmatchedPbi}
+  ];
+  setProgress(82,'Excel output तैयार हो रहा है…');
+  const wb=XLSX.utils.book_new();
+  const add=(name,rows)=>{const ws=XLSX.utils.json_to_sheet(rows);ws['!autofilter']={ref:ws['!ref']};ws['!cols']=Object.keys(rows[0]||{}).map(k=>({wch:Math.min(36,Math.max(14,k.length+2))}));XLSX.utils.book_append_sheet(wb,ws,name);};
+  add('MASTER_REPORT',master);add('SUMMARY',summary);add('ERROR_REPORT',errors.length?errors:[{'Result':'No unmatched or ambiguous ERP rows'}]);add('VEHICLE_CONFLICTS',conflicts.length?conflicts:[{'Result':'No multiple-vehicle GRN conflicts'}]);add('VEHICLE_BLANKS',vehicleMissing.length?vehicleMissing:[{'Result':'No blank vehicle numbers for ERP rows with GRN'}]);
+  const stamp=new Date().toISOString().slice(0,10).replace(/-/g,'');
+  XLSX.writeFile(wb,'ERP_POWER_BI_MASTER_'+stamp+'.xlsx');
+  setProgress(100,'Complete — Excel डाउनलोड शुरू हो गया है।');
+  $('results').innerHTML=`<div class="metrics">
+   <div class="metric"><b>${erp.length.toLocaleString('en-IN')}</b><small>ERP rows</small></div>
+   <div class="metric"><b class="good">${master.filter(r=>r['Match Status']==='MATCHED').length.toLocaleString('en-IN')}</b><small>Matched</small></div>
+   <div class="metric"><b class="warn">${errors.length.toLocaleString('en-IN')}</b><small>Unmatched / ambiguous</small></div>
+   <div class="metric"><b class="${conflicts.length?'bad':'good'}">${conflicts.length}</b><small>Vehicle conflicts</small></div>
+  </div><p class="note">ध्यान दें: unmatched rows को हटाया नहीं गया है। सभी ERP rows Master Report में रखी गई हैं। Error Report और Vehicle Blanks में manually review करें। Blank batch number को error नहीं माना गया है।</p>`;
+ }catch(e){$('status').textContent='Error: '+e.message;$('results').innerHTML='<p class="bad">'+esc(e.message)+'</p>';}
+ finally{$('mergeBtn').disabled=!(erpFile&&pbiFile);}
+});
+</script>
+</body>
+</html>
